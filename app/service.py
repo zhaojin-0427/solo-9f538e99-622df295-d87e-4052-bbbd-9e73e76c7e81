@@ -70,9 +70,77 @@ def parse_score(raw: Any) -> float:
 # 交分
 # ---------------------------------------------------------------------------
 
+VOID_REASON_LABELS = {"recusal": "补报回避", "replacement": "补位改派"}
+
+
+def describe_assignment(row: sqlite3.Row) -> dict:
+    """把一行派单描述成“只关于这一张单”的状态快照。
+
+    state 取值：
+      * ``pending``  —— 仍有效（active）且尚未交分，可以提交/重试；
+      * ``scored``   —— 仍有效且已收分，分数以库中为准，不可重复提交；
+      * ``voided``   —— 已作废（回避或改派），提交一律拒收。
+    """
+    if row["status"] != "active":
+        state = "voided"
+    elif row["score"] is not None:
+        state = "scored"
+    else:
+        state = "pending"
+    return {
+        "assignment_id": row["id"],
+        "work_code": row["work_code"],
+        "judge_code": row["judge_code"],
+        "status": row["status"],
+        "state": state,
+        "score": row["score"],
+        "submitted_at": row["submitted_at"],
+        "voided_at": row["voided_at"],
+        "void_reason": row["void_reason"],
+        "void_reason_label": VOID_REASON_LABELS.get(row["void_reason"],
+                                                    row["void_reason"] or ""),
+        "can_submit": state == "pending",
+    }
+
+
+def get_assignment_state(db: sqlite3.Connection, assignment_id: int) -> dict:
+    """核对：只按派单号查询这张原派单，不做补位规划、不改任何数据。"""
+    row = db.execute(
+        "SELECT * FROM assignments WHERE id = ?", (assignment_id,)
+    ).fetchone()
+    if row is None:
+        raise ServiceError(f"派单 #{assignment_id} 不存在", 404,
+                           "assignment_not_found",
+                           extra={"assignment_id": assignment_id,
+                                  "state": "missing"})
+    return describe_assignment(row)
+
+
+def _conflict_from_row(row: sqlite3.Row) -> ServiceError | None:
+    """条件更新失败（被并发抢先）时，按库里现状给出精确的 409 错误。"""
+    if row["status"] != "active":
+        return ServiceError(
+            f"派单 #{row['id']} 已作废"
+            + (f"（原因：{row['void_reason']}）" if row["void_reason"] else "")
+            + "，旧单分数被拒收",
+            409, "assignment_voided", extra=describe_assignment(row),
+        )
+    if row["score"] is not None:
+        return ServiceError(
+            f"派单 #{row['id']} 已交过分（{row['score']:g}），每单只收一次",
+            409, "already_scored", extra=describe_assignment(row),
+        )
+    return None
+
+
 def submit_score(db: sqlite3.Connection, assignment_id: int,
                  raw_score: Any) -> dict:
-    """对一张派单交分。每单仅一次；作废单（含改派后的旧单）一律拒收。"""
+    """对一张派单交分。每单仅一次；作废单（含改派后的旧单）一律拒收。
+
+    重复点击 / 两个标签页同时交同一单时，``BEGIN IMMEDIATE`` 串行化 +
+    条件更新 ``WHERE score IS NULL`` 保证只有先入库的一份被接受，
+    后到的请求收到 409，并在错误详情里带回库中实际分数。
+    """
     score = parse_score(raw_score)
 
     db.execute("BEGIN IMMEDIATE")
@@ -83,22 +151,9 @@ def submit_score(db: sqlite3.Connection, assignment_id: int,
         if row is None:
             raise ServiceError(f"派单 #{assignment_id} 不存在", 404,
                                "assignment_not_found")
-        if row["status"] != "active":
-            raise ServiceError(
-                f"派单 #{assignment_id} 已作废"
-                + (f"（原因：{row['void_reason']}）" if row["void_reason"] else "")
-                + "，旧单分数被拒收",
-                409, "assignment_voided",
-                extra={"assignment_id": assignment_id,
-                       "void_reason": row["void_reason"]},
-            )
-        if row["score"] is not None:
-            raise ServiceError(
-                f"派单 #{assignment_id} 已交过分（{row['score']:g}），每单只收一次",
-                409, "already_scored",
-                extra={"assignment_id": assignment_id,
-                       "score": row["score"]},
-            )
+        conflict = _conflict_from_row(row)
+        if conflict is not None:
+            raise conflict
 
         cur = db.execute(
             "UPDATE assignments SET score = ?, "
@@ -107,7 +162,13 @@ def submit_score(db: sqlite3.Connection, assignment_id: int,
             (score, assignment_id),
         )
         if cur.rowcount != 1:
-            # 并发下被别人抢先交分/作废
+            # 理论上 BEGIN IMMEDIATE 已串行化；仍保留条件更新作为最后防线
+            latest = db.execute(
+                "SELECT * FROM assignments WHERE id = ?", (assignment_id,)
+            ).fetchone()
+            conflict = _conflict_from_row(latest) if latest is not None else None
+            if conflict is not None:
+                raise conflict
             raise ServiceError("交分状态已变化，请刷新后重试", 409,
                                "score_state_changed")
 
@@ -117,6 +178,9 @@ def submit_score(db: sqlite3.Connection, assignment_id: int,
             "judge_code": row["judge_code"],
             "score": score,
         })
+        saved = db.execute(
+            "SELECT * FROM assignments WHERE id = ?", (assignment_id,)
+        ).fetchone()
         db.execute("COMMIT")
     except ServiceError:
         _rollback_quiet(db)
@@ -125,7 +189,7 @@ def submit_score(db: sqlite3.Connection, assignment_id: int,
         _rollback_quiet(db)
         raise ServiceError(f"交分写入失败：{exc}", 500, "write_failed") from exc
 
-    return {"assignment_id": assignment_id, "score": score, "accepted": True}
+    return {**describe_assignment(saved), "accepted": True}
 
 
 # ---------------------------------------------------------------------------

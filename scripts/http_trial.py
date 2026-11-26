@@ -38,8 +38,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 opener = urllib.request.build_opener(NoRedirect)
 
 
-def call(method: str, path: str, body=None, form=None):
-    headers: dict[str, str] = {}
+def call(method: str, path: str, body=None, form=None, extra=None):
+    headers: dict[str, str] = dict(extra or {})
     data = None
     if body is not None:
         data = json.dumps(body).encode("utf-8")
@@ -215,6 +215,85 @@ def main() -> int:
     w08 = next(w for w in state["works"] if w["code"] == "W08")
     print("      W08 有效派单:",
           [(a["judge_code"], a["score"]) for a in w08["active_assignments"]])
+
+    # 12. 派单页逐行提交与核对原派单（新增交互）
+    st, _, js = call_json("POST", "/api/admin/load?replace=1", sample)
+    check("再次重载样例供行内交互试跑", st == 200 and js.get("ok"), f"{st}")
+    state = call_json("GET", "/api/state")[2]
+    pending_by_judge: dict[str, list[int]] = {}
+    for w in state["works"]:
+        for a in w["active_assignments"]:
+            if a["score"] is None:
+                pending_by_judge.setdefault(a["judge_code"], []).append(a["id"])
+    judge_code, pendings = max(pending_by_judge.items(), key=lambda kv: len(kv[1]))
+    check(f"评委 {judge_code} 有至少两张待评单可交错提交",
+          len(pendings) >= 2, f"{pendings}")
+
+    st, _, js = call_json(
+        "GET", f"/assignments/{pendings[0]}/state")
+    check("核对待评单：state=pending 且允许提交",
+          st == 200 and js["state"] == "pending"
+          and js["can_submit"] is True, f"{st} {js}")
+
+    st, hdrs, body = call("POST", f"/assignments/{pendings[0]}/score",
+                          form={"score": "86"})
+    check("无 JS 表单交分后留在原派单页（302 回本页）",
+          st == 302
+          and hdrs.get("Location", "").startswith(f"/judges/{judge_code}"),
+          f"{st} {hdrs.get('Location')}")
+
+    st, _, js = call_json(
+        "GET", f"/assignments/{pendings[0]}/state")
+    check("核对已收分单：返回库里的分数且停用提交",
+          st == 200 and js["state"] == "scored" and js["score"] == 86
+          and js["can_submit"] is False, f"{st} {js}")
+
+    # 对同一张单并发/重复提交：只有先入库的一份生效
+    st1, _, r1 = call("POST", f"/assignments/{pendings[1]}/score",
+                      form={"score": "70"}, extra={"X-Requested-With": "fetch"})
+    st2, _, r2 = call("POST", f"/assignments/{pendings[1]}/score",
+                      form={"score": "99"}, extra={"X-Requested-With": "fetch"})
+    check("同一单第二次提交被 409 already_scored",
+          st1 == 200 and st2 == 409 and '"already_scored"' in r2,
+          f"{st1}/{st2}")
+
+    st, _, js = call_json("GET", f"/assignments/{pendings[1]}/state")
+    check("库中保留先入库的分数", js["score"] == 70, f"{js['score']}")
+
+    # 40 路并发交同一单：只允许一份入库，其余全部 409 且能读到库中分数
+    import concurrent.futures
+
+    state = call_json("GET", "/api/state")[2]
+    target = None
+    for w in state["works"]:
+        for a in w["active_assignments"]:
+            if a["judge_code"] == judge_code and a["score"] is None:
+                target = a["id"]
+                break
+        if target:
+            break
+    if target is not None:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
+            futures = [pool.submit(
+                call, "POST", f"/assignments/{target}/score",
+                form={"score": str(50 + i)},
+                extra={"X-Requested-With": "fetch"}) for i in range(40)]
+            outcomes = [f.result() for f in futures]
+        wins = [o for o in outcomes if o[0] == 200]
+        losses = [o for o in outcomes if o[0] == 409]
+        db_state = call_json("GET", f"/assignments/{target}/state")[2]
+        check("40 路并发交同一单：恰好 1 份入库，其余 39 份 409",
+              len(wins) == 1 and len(losses) == 39, f"{len(wins)}/{len(losses)}")
+        check("并发后库中分数等于胜出请求提交的分数",
+              db_state["state"] == "scored"
+              and all(json.loads(o[2])["score"] == db_state["score"]
+                      for o in wins), f"{db_state}")
+
+    # 核对只查原派单：不存在时 404，不臆造结果
+    st, _, body = call("GET", "/assignments/99001/state",
+                       extra={"X-Requested-With": "fetch"})
+    check("核对不存在的派单号返回 404",
+          st == 404 and "assignment_not_found" in body, f"{st}")
 
     print()
     if failures:

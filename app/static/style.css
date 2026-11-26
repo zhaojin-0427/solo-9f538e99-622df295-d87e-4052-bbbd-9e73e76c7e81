@@ -62,7 +62,17 @@ table.grid th, table.grid td { padding: 10px 12px; border-bottom: 1px solid var(
 table.grid th { background: #f0f3f8; font-weight: 600; color: #334155; white-space: nowrap; }
 table.grid tr:last-child td { border-bottom: none; }
 table.grid tr.voided td { color: #9aa3af; background: #fafbfc; text-decoration: line-through; text-decoration-color: #c3cad6; }
+table.grid tr.voided .badge, table.grid tr.voided .kv { text-decoration: none; }
 table.grid tr.row-danger { background: #fff7f7; }
+table.grid tr.row-scored { background: #f3fdf6; }
+table.grid tr.row-voided td { color: #9aa3af; background: #fafbfc; }
+table.grid tr[data-state="voided"] .row-score { color: #9aa3af; }
+
+.row-msg { font-size: 13px; margin-top: 6px; max-width: 460px; line-height: 1.45; }
+.row-msg.ok { color: var(--ok); }
+.row-msg.err { color: var(--danger); }
+.row-msg.warn { color: var(--warn); }
+.row-msg.info { color: var(--brand-dark); }
 
 .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
 .badge.active { background: var(--info-bg); color: var(--brand-dark); }

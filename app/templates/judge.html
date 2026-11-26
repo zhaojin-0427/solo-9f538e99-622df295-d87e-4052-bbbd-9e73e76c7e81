@@ -11,54 +11,68 @@
 {% if request.args.get('scored') %}
   <div class="alert ok">✅ 派单 #{{ request.args.get('scored') }} 交分成功。每单只能交一次，如需更正请联系组委会按回避/改派流程处理。</div>
 {% endif %}
-{% if form_error %}
-  <div class="alert err">⛔ {{ form_error }}</div>
-{% endif %}
+
+<div class="alert info">
+  可以在本页先把几张单的分数都填好，再逐张提交。提交只更新这一行，其他草稿照留；
+  一张单等待回执时，其他单仍可照常填写与提交。
+  收不到回执时输入不会丢，点该行“核对”即可查询原派单的真实状态。
+</div>
 
 <div class="panel tight">
-  <table class="grid">
+  <table class="grid" id="orders-table">
     <thead>
       <tr><th>派单号</th><th>作品</th><th>状态</th><th>评分 / 交分</th><th>时间</th></tr>
     </thead>
     <tbody>
     {% for a in assignments %}
       {% if a.status == 'voided' %}
-        <tr class="voided">
+        <tr class="voided" data-assignment-id="{{ a.id }}" data-state="voided">
           <td class="mono">#{{ a.id }}</td>
           <td>{{ a.work_code }} {% if a.work_title %}<span class="kv">{{ a.work_title }}</span>{% endif %}</td>
-          <td><span class="badge voided">已作废 · {{ {'recusal':'回避','replacement':'改派'} .get(a.void_reason, a.void_reason or '') }}</span></td>
-          <td>
-            {% if a.score is not none %}原评分 {{ a.score | score_fmt }} 已失效{% else %}未交分，旧单提交将被拒收{% endif %}
+          <td class="row-status"><span class="badge voided">已作废 · {{ {'recusal':'回避','replacement':'改派'} .get(a.void_reason, a.void_reason or '') }}</span></td>
+          <td class="row-score">
+            {% if a.score is not none %}<span class="kv">原评分 {{ a.score | score_fmt }} 已失效</span>
+            {% else %}<span class="kv">未交分，旧单提交将被拒收</span>{% endif %}
           </td>
           <td class="kv">{{ a.voided_at or '' }}</td>
         </tr>
       {% else %}
-        <tr class="{% if error_assignment_id == a.id %}row-danger{% endif %}">
+        <tr class="{% if error_assignment_id == a.id %}row-danger{% endif %}"
+            data-assignment-id="{{ a.id }}" data-state="{% if a.score is not none %}scored{% else %}pending{% endif %}">
           <td class="mono">#{{ a.id }}</td>
           <td><a href="{{ url_for('main.work_detail', code=a.work_code) }}">{{ a.work_code }}</a>
             {% if a.work_title %}<span class="kv">{{ a.work_title }}</span>{% endif %}</td>
-          <td>
+          <td class="row-status">
             {% if a.score is not none %}<span class="badge scored">已交分 · 有效</span>
             {% else %}<span class="badge pending">待评</span>{% endif %}
           </td>
-          <td>
+          <td class="row-score">
             {% if a.score is not none %}
-              <span class="sc" style="font-weight:700;color:var(--ok)">{{ a.score | score_fmt }}</span>
+              <span class="sc" style="font-weight:700;color:var(--ok)" data-lib-score>{{ a.score | score_fmt }}</span>
               <span class="help">（不可重复提交）</span>
             {% else %}
-              <form class="score-form" method="post"
-                    action="{{ url_for('main.submit_score_form', assignment_id=a.id) }}">
-                <input type="number" name="score" min="0" max="100" step="0.1"
-                       required placeholder="0–100" style="width:110px"
-                       {% if error_assignment_id == a.id %}autofocus{% endif %}>
-                <button class="btn small" type="submit">提交分数</button>
-              </form>
-              {% if error_assignment_id == a.id and form_error %}
-                <div class="alert err" style="margin:6px 0 0">{{ form_error }}</div>
-              {% endif %}
+              <div class="score-editor">
+                <form class="score-form" method="post"
+                      action="{{ url_for('main.submit_score_form', assignment_id=a.id) }}">
+                  <input type="number" name="score" min="0" max="100" step="0.1"
+                         required placeholder="0–100" style="width:110px"
+                         {% if error_assignment_id == a.id %}autofocus{% endif %}>
+                  <button class="btn small" type="submit">提交分数</button>
+                  <button class="btn small secondary js-check" type="button"
+                          data-check-url="{{ url_for('main.assignment_state', assignment_id=a.id) }}"
+                          title="只查询这张原派单（#{{ a.id }}）在库里的真实状态">
+                    核对
+                  </button>
+                </form>
+                <div class="row-msg" aria-live="polite">
+                  {% if error_assignment_id == a.id and form_error %}
+                    <span class="err">{{ form_error }}</span>
+                  {% endif %}
+                </div>
+              </div>
             {% endif %}
           </td>
-          <td class="kv">{{ a.submitted_at or '—' }}</td>
+          <td class="kv row-time">{{ a.submitted_at or '—' }}</td>
         </tr>
       {% endif %}
     {% else %}
@@ -67,5 +81,11 @@
     </tbody>
   </table>
 </div>
-<p class="help">说明：改派确认后，被撤下的旧派单立即变为“已作废”，向其提交分数会收到 409 拒收。</p>
+<p class="help">说明：改派确认后，被撤下的旧派单立即变为“已作废”，向其提交分数会收到 409 拒收；
+  改派的新单出现在新的一行，另行填写即可。</p>
+
+{% if row_notice %}
+  <script id="row-notice-data" type="application/json">{{ row_notice | tojson }}</script>
+{% endif %}
+<script src="{{ url_for('static', filename='judge.js') }}"></script>
 {% endblock %}

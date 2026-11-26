@@ -7,6 +7,12 @@ Flask + SQLite 的服务端渲染网页（另附一套同义 JSON API）。支�
 
 - 每件作品必须由 **两名不同评委** 打分；
 - 评委在各自的派单页交分，**每单只收一次**；
+- 派单页支持**先填好几张单的草稿再逐张提交**：提交只更新本行，其他草稿原样保留；
+  一张单等待回执时，其他单照常填写与提交（逐行异步，互不阻塞）；
+- 收不到回执时**本行输入保留**，引导评委点“核对”；核对**只查这张原派单**：
+  仍有效已收分 -> 显示库里的分数并停用提交；仍有效待评 -> 允许重试；
+  已作废 -> 原行提示并停用提交，改派的新单另行填写；
+- **重复点击 / 两个标签页同时交同一单**：以先入库的一份为准，后到的 409 并带回库中分数；
 - 待评、已交分的有效派单都占用接单上限（已交分不会释放名额）；
 - **补报回避立即作废**对应有效派单及其评分，两份有效评分未收齐时总分立即隐藏；
 - 补位预览在回避关系与接单上限内全局补齐席位，**保留所有已交分派单**，
@@ -78,6 +84,13 @@ python -m pytest
 python scripts/http_trial.py http://127.0.0.1:8000
 ```
 
+可选的浏览器 UI 试跑（Playwright，非运行时依赖；会驱动真实 Chromium 点击填表）：
+
+```bash
+npm install playwright && npx playwright install chromium
+BASE=http://127.0.0.1:8000 node scripts/ui_trial.js
+```
+
 ---
 
 ## 3. JSON 输入格式
@@ -129,7 +142,8 @@ python scripts/http_trial.py http://127.0.0.1:8000
 | `GET /works/<code>`（别名 `/work/<code>`） | 作品派单全记录（含作废单/原因/时间）、该作回避 |
 | `GET /judges` | 评委列表与有效派单/上限 |
 | `GET /judges/<code>`（别名 `/judge/<code>`） | **评委派单页**，待评单内联交分；已交分只读；作废单置灰 |
-| `POST /assignments/<id>/score`（另有单数别名 `/assignment/<id>/score`） | 表单交分；成功 302，重复/作废/非法返回 4xx 页面 |
+| `POST /assignments/<id>/score`（另有单数别名 `/assignment/<id>/score`） | 表单交分。页面 JS 走逐行异步提交，只更新本行；无 JS 时 POST 后 302 回同一派单页。重复/作废/非法返回 4xx（异步请求返回 JSON 并带回库中状态） |
+| `GET /assignments/<id>/state`（别名 `/assignment/<id>/state`） | **核对原派单**：只按派单号查询这一张单的库中状态，返回 `state=pending/scored/voided/missing`、分数与是否可提交；不涉及补位规划 |
 | `GET/POST /recusals` | 补报回避；POST 后立即作废对应派单与评分，并跳转新预览 |
 | `GET /preview` | 即时生成一份新预览并 302 到 `/previews/<token>` |
 | `POST /previews` | 同上（按钮用） |
@@ -143,6 +157,7 @@ JSON API（语义与网页一致）：
 ```text
 GET  /api/state
 POST /api/assignments/<id>/score      {"score": 90}
+GET  /api/assignments/<id>/state      # 核对原派单状态（含库中分数）
 POST /api/recusals                    {"judge_code":"J01","work_code":"W07"}
 POST /api/previews
 GET  /api/previews/<token>
@@ -195,6 +210,28 @@ HTTP 状态码：`400` 输入问题、`404` 不存在、`409` 重复交分/旧�
 - 预览生成只是一次普通插入，不持有事务/锁，所以“打开预览或重算期间，
   评委照常交分”；评委交分也不会被预览阻塞。
 
+### 5.3 派单页：逐行提交、回执丢失与核对
+
+页面只做“把每一行当成独立的小表单”，不与整页刷新或补位逻辑耦合：
+
+- 提交走 `fetch`（带 `X-Requested-With: fetch`），只重绘**本行**；
+  其他行的 `<input>` 完全不动，所以先填好的草稿不会被清掉。
+  `sessionStorage` 按派单号暂存草稿，刷新/误关标签页再回来也能恢复；
+- 每行提交时只禁用**本行**的输入与按钮，其他行不受影响（`fetch` 并行），
+  因此两单可以交错等待、交错返回；
+- 网络失败、响应被掐断、或服务端返回 500/非 JSON 时，**不臆断成功或失败**：
+  本行进入“待核对”，保留输入并停用提交，提示点“核对”；
+- “核对”调用 `GET /assignments/<id>/state`，**只按派单号查这一张单**，不生成预览、
+  不触发补位、不改数据。按库中实况三分支处理：
+  - `scored`：显示库里的分数，停用提交（已收分，不允许重复交）；
+  - `pending`：恢复可提交，评委确认分数后重试；
+  - `voided`：原行标记已作废、停用提交，并提示改派的新单会出现在派单页；
+- 重复点击或两个标签页同时交同一单：服务端 `BEGIN IMMEDIATE` + 条件更新
+  保证只有先入库的一份被接受；后到者收到 409，响应体带库中分数，
+  页面据此把该行显示成“已收分（先入库者）”。
+- 没有 JS 时退化为普通表单 POST：成功后 302 回同一派单页，失败直接渲染本页，
+  提示只出现在出错那一行（其余行的草稿由浏览器正常刷新丢失，属无 JS 的固有限制）。
+
 ---
 
 ## 6. 交付前自测结果（本环境实际执行）
@@ -202,7 +239,7 @@ HTTP 状态码：`400` 输入问题、`404` 不存在、`409` 重复交分/旧�
 运行环境：Python 3.11.2，Flask 3.1.3，gunicorn 27.0.1，pytest 9.2.0
 （依赖装在临时 venv 中；仓库代码未使用任何第三方算法/数据库扩展）。
 
-### 6.1 自动化测试：`python -m pytest` → **17 passed**
+### 6.1 自动化测试：`python -m pytest` → **21 passed**
 
 ```text
 tests/test_flows.py
@@ -220,13 +257,17 @@ tests/test_flows.py
   test_failure_mid_adds_still_rolls_back_removes PASSED
   test_concurrent_scoring_has_single_winner PASSED
   test_loader_rejects_more_than_24_works PASSED
+  test_fetch_submit_only_updates_this_row_json PASSED      # 逐行提交 / 重复单
+  test_check_only_original_assignment PASSED               # 核对只查原派单
+  test_html_row_notice_after_voided_submit PASSED          # 无 JS 也留在原页、原行提示
+  test_replace_load_resets_assignment_ids PASSED
 tests/test_solver.py
   test_solver_matches_bruteforce_random PASSED   # 460 随机例对拍暴力最优
   test_full_state_needs_no_change PASSED
   test_sample_cascade_min_one_removal PASSED
 ```
 
-### 6.2 真实 HTTP 试跑：`scripts/http_trial.py` → **23 项检查全部 PASS**
+### 6.2 真实 HTTP 试跑：`scripts/http_trial.py` → **33 项检查全部 PASS**
 
 分别对真实 gunicorn（与 Docker 同一条启动命令，`-w 1 --threads 8`，
 试跑于 `:8000`）和 Flask dev server（`:8766`，验证空库自动载入样例）执行，
@@ -254,7 +295,17 @@ tests/test_solver.py
 [PASS] 最终每件作品恰有 2 名不同评委
        W07 有效派单: [('J05', None), ('J04', None)]
        W08 有效派单: [('J02', 76.0), ('J01', None)]
-== 全部 23 项 HTTP 试跑检查通过 ==
+--- 新增：派单页逐行提交 / 核对原派单 ---
+[PASS] 评委 J05 有至少两张待评单可交错提交
+[PASS] 核对待评单：state=pending 且允许提交
+[PASS] 无 JS 表单交分后留在原派单页（302 回本页）
+[PASS] 核对已收分单：返回库里的分数且停用提交
+[PASS] 同一单第二次提交被 409 already_scored
+[PASS] 库中保留先入库的分数
+[PASS] 40 路并发交同一单：恰好 1 份入库，其余 39 份 409
+[PASS] 并发后库中分数等于胜出请求提交的分数
+[PASS] 核对不存在的派单号返回 404
+== 全部 33 项 HTTP 试跑检查通过 ==
 ```
 
 另外实际核对过：
@@ -267,7 +318,66 @@ tests/test_solver.py
 - `compose.yml` 通过 YAML 解析，服务/端口/卷/构建上下文齐全；
   所有 JSON 样例均可解析；`python -m compileall app tests scripts` 通过。
 
-### 6.3 手工复现这两个规定动作（UI）
+### 6.3 真实浏览器 UI 试跑：`scripts/ui_trial.js` → **44 项检查全部 PASS**
+
+用 Playwright + Chromium（headless）对真实 gunicorn 页面执行，实际点击与填表。
+脚本不在运行时依赖内，属可选自测工具（见脚本头部用法）。
+
+```text
+[PASS] J05 派单页有至少 3 张待评单
+[PASS] 三张单的草稿同时存在                  # 80 / 81 / 82 一同填好
+[PASS] 提交后第一行变为已收分                 # 只更新本行
+[PASS] 第一行显示库中分数 80
+[PASS] 第一行不再有输入框
+[PASS] 其他行草稿全部保留                     # 81 / 82 未受影响
+[PASS] 第二行收分 81
+[PASS] 第三行草稿 82 仍在
+[PASS] 刷新后未提交的草稿仍在                 # sessionStorage 暂存
+--- 两单交错返回 ---
+[PASS] 第一单等待回执时按钮显示提交中
+[PASS] 第一单等待中，第二单输入框仍可用
+[PASS] 第二单先返回并收分 92
+[PASS] 此时第一单仍在等待（未误标成功）
+[PASS] 第一单随后返回并收分 90（交错完成）
+--- 回执丢失后核对 ---
+[PASS] 回执丢失后行状态为待核对
+[PASS] 回执丢失后输入仍保留 88
+[PASS] 回执丢失后提交按钮停用
+[PASS] 提示引导点核对
+[PASS] 核对后显示库中分数 88                  # 原单仍有效且已收分
+[PASS] 核对提示“库中分数”
+[PASS] 核对后本行不可再提交
+[PASS] 服务端记录该单已收分 88
+[PASS] 核对确认仍待评：输入保留 77            # 原单仍待评 -> 可重试
+[PASS] 服务端该单仍待评
+[PASS] 核对仍待评后重试成功
+[PASS] 回执丢失（原单已作废）时输入保留        # 提交前被回避作废
+[PASS] 核对发现原单已作废并停用提交
+[PASS] 核对提示原单已作废且改派新单另填
+[PASS] 服务端该单确实已作废且无分数
+--- 改派后的原单 ---
+[PASS] 旧单 #15 显示已作废
+[PASS] 旧单行无输入框
+[PASS] 旧单行提示已作废
+[PASS] 改派新单作为新的一行出现
+[PASS] 提交到已作废旧单：原行变为已作废
+[PASS] 原行提示停用提交
+[PASS] 原行输入框已移除
+--- 两个标签页同时交同一单 ---
+[PASS] 两个标签页同时交同一单：库中只有一个分数
+[PASS] 两个标签页都显示已收分（先入库者）
+[PASS] 两页显示的分数与库中一致
+--- 无 JS 回退 ---
+[PASS] 无 JS 提交后回到同一派单页
+[PASS] 无 JS 后该行显示已收分
+[PASS] 页面无 JS 运行时错误
+== 44 项 UI 检查，0 项失败 ==
+```
+
+库层的并发结论另有 40 并发实测：恰好 1 份入库，其余 39 份 409
+`already_scored`，且 409 响应体里带回库中已收的分数。
+
+### 6.4 手工复现这两个规定动作（UI）
 
 1. `docker compose up --build` → <http://localhost:8000>；
 2. 打开“补报回避”，选 `J01` / `W07` 并确认（提示 #13 单 70 分已作废）；
@@ -301,12 +411,15 @@ tests/test_solver.py
 │   ├── loader.py          # JSON 解析/校验/原子载入
 │   ├── service.py         # 交分/回避/预览/确认/总览（事务与并发）
 │   ├── routes.py          # 网页路由 + /api JSON 接口
-│   ├── templates/         # 9 个服务端渲染模板
-│   └── static/style.css
+│   ├── templates/         # 10 个服务端渲染模板
+│   └── static/
+│       ├── style.css
+│       └── judge.js       # 派单页逐行提交/核对（无框架；无 JS 时服务端回退）
 ├── data/sample_data.json
 ├── examples/infeasible_demo.json
 ├── scripts/http_trial.py  # 纯标准库真实 HTTP 端到端试跑
-├── tests/                 # 17 个 pytest 用例（含暴力对拍/并发/故障注入）
+├── scripts/ui_trial.js    # 可选：Playwright 浏览器 UI 试跑
+├── tests/                 # 21 个 pytest 用例（含暴力对拍/并发/故障注入）
 ├── Dockerfile
 ├── compose.yml
 ├── entrypoint.sh
@@ -319,11 +432,13 @@ tests/test_solver.py
 
 ## 8. 缺项与限制（如实说明）
 
-1. **本交付环境没有安装/无法运行 Docker**（`docker: command not found`），
+1. **本交付环境没有安装/无法运行 Docker**（`docker: command not found`，
+   也没有容器运行时；无权限建立 user namespace），
    因此 `docker compose up --build` 的镜像构建与 compose 实际起容器
    **未能在本环境实跑**；已做的替代验证是：校验 compose YAML/Dockerfile 引用、
-   在本机用 venv 实际执行 `entrypoint.sh` 的 seed/跳过分支、
-   并用 Dockerfile 中的同一条 gunicorn 命令真实起服务通过全部 HTTP 试跑。
+   按 Dockerfile 的 COPY 布局搭出同样的目录树并实际执行 `entrypoint.sh`
+   （首次建库+载入 8 作品样例、第二次正确跳过 seed）、
+   并用 Dockerfile 中的同一条 gunicorn 命令真实起服务通过全部 HTTP 与浏览器试跑。
    镜像基于官方 `python:3.11-slim`，仅 `pip install -r requirements.txt`，
    无特殊系统依赖，预期可直接构建。
 2. **没有做登录/鉴权与多角色权限**：题目未要求；知道评委编号即可打开其派单页，
@@ -338,5 +453,12 @@ tests/test_solver.py
 6. “缺评委作品”的列表来自一个最大流最优填充方案下未满足的作品集合；
    在极端全局容量竞争下，具体哪几件被列为缺口可能随等价最优解略有差异，
    但“是否完全可补齐”的判断是精确的。
-7. 未提供浏览器 JS 自动化截图；所有 UI 路径均通过 Flask test client
-   与真实 HTTP 请求验证状态码和关键文案。
+7. **浏览器端状态保存在页面内存 / `sessionStorage`**：草稿按派单号存在当前标签页
+   的 `sessionStorage`，同一标签内刷新会恢复；**换设备、换浏览器或清站点数据后草稿不保留**。
+   本轮提交的回执没有服务器侧幂等键，靠“每单只收一次 + 核对接口”保证不重复计分，
+   而不是靠请求去重表。
+8. 核对接口只反映**查询那一刻**的库中状态；核对通过到真正重试之间若该单被改派/作废，
+   重试提交仍会被服务端 409 拒绝并在原行提示（不会写入分数）。
+9. 未做浏览器截图/像素级视觉回归；UI 行为用 Playwright 脚本
+   （`scripts/ui_trial.js`，44 项断言）在真实 Chromium 中点击验证，
+   其余页面用 Flask test client 与真实 HTTP 请求验证状态码和关键文案。

@@ -276,6 +276,9 @@ def load_payload(
             for table in ("events", "previews", "assignments",
                           "recusals", "judges", "works"):
                 conn.execute(f"DELETE FROM {table}")
+            # 替换载入让派单号重新从 1 开始，便于演示时引用固定编号
+            conn.execute("DELETE FROM sqlite_sequence "
+                         "WHERE name='assignments'")
 
         for i, w in enumerate(data["works"]):
             conn.execute(

@@ -36,7 +36,7 @@ from .db import get_db
 from .loader import LoaderError, load_payload
 from .service import (
     ServiceError, assess_preview, confirm_preview, create_preview,
-    overview, report_recusal, submit_score,
+    get_assignment_state, overview, report_recusal, submit_score,
 )
 
 bp = Blueprint("main", __name__)
@@ -44,6 +44,8 @@ bp = Blueprint("main", __name__)
 
 def wants_json() -> bool:
     if request.path.startswith("/api/"):
+        return True
+    if request.headers.get("X-Requested-With") == "fetch":
         return True
     return "application/json" in request.headers.get("Accept", "") and \
         "text/html" not in request.headers.get("Accept", "")
@@ -158,35 +160,63 @@ def judge_page_alias(code: str):
 
 
 @bp.post("/assignments/<int:assignment_id>/score")
-@bp.post("/assignment/<int:assignment_id>/score")  # 单数资源别名
 def submit_score_form(assignment_id: int):
     raw = request.form.get("score", "")
     db = get_db()
+    async_request = request.headers.get("X-Requested-With") == "fetch"
     try:
         result = submit_score(db, assignment_id, raw)
     except ServiceError as err:
-        # 网页端直接在派单页内显式报错（保留 4xx 状态码，拒收语义明确）
+        if wants_json():
+            return handle_service_error(err)
+        # 网页端保留在派单页，只在出错的那一行展示提示
         row = db.execute(
             "SELECT judge_code FROM assignments WHERE id=?",
             (assignment_id,)).fetchone()
         if row is not None:
             ctx = judge_context(row["judge_code"])
+            state = get_assignment_state(db, assignment_id)
             return render_template(
                 "judge.html",
-                form_error=err.message,
-                form_error_code=err.code,
+                row_notice={assignment_id: {
+                    "tone": "err", "code": err.code,
+                    "message": err.message, "state": state,
+                }},
                 error_assignment_id=assignment_id,
+                form_error=err.message,
                 **ctx,
             ), err.status
         return render_template("error.html", message=err.message,
                                code=err.code, status=err.status), err.status
 
-    judge_row = db.execute(
-        "SELECT judge_code FROM assignments WHERE id=?",
-        (assignment_id,)).fetchone()
+    if async_request:
+        return jsonify({"ok": True, **result})
+
+    # 无 JS 兜底：POST 后回到同一派单页（行内状态由模板按库中数据重渲染）
     return redirect(url_for("main.judge_page",
-                            code=judge_row["judge_code"],
+                            code=result["judge_code"],
                             scored=assignment_id))
+
+
+@bp.post("/assignment/<int:assignment_id>/score")  # 单数资源别名
+def submit_score_form_alias(assignment_id: int):
+    return submit_score_form(assignment_id)
+
+
+@bp.get("/assignments/<int:assignment_id>/state")
+def assignment_state(assignment_id: int):
+    """核对“原派单”：只按派单号查库里这一张单的现状，不涉及补位规划。
+
+    仍有效且已收分 -> 返回库里的分数；仍有效待评 -> 允许重试；
+    已作废 -> 原行提示并停用提交，改派的新单在别处另填。
+    """
+    state = get_assignment_state(get_db(), assignment_id)
+    return jsonify({"ok": True, **state})
+
+
+@bp.get("/assignment/<int:assignment_id>/state")  # 单数资源别名
+def assignment_state_alias(assignment_id: int):
+    return assignment_state(assignment_id)
 
 
 # ---------------------------------------------------------------------------
@@ -383,6 +413,12 @@ def api_score(assignment_id: int):
     raw = body.get("score", request.form.get("score"))
     result = submit_score(get_db(), assignment_id, raw)
     return jsonify({"ok": True, **result})
+
+
+@api.get("/assignments/<int:assignment_id>/state")
+def api_assignment_state(assignment_id: int):
+    return jsonify({"ok": True,
+                    **get_assignment_state(get_db(), assignment_id)})
 
 
 @api.post("/recusals")

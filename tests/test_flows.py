@@ -156,7 +156,7 @@ def test_preview_target_scored_requires_recompute_and_old_orders_rejected(
     # 预览打开期间，评委给“预览要撤的单”交了分 —— 交分本身成功
     s = client.post(f"/assignments/{old_target}/score",
                     data={"score": "76"})
-    assert s.status_code == 302  # 表单交分成功后重定向
+    assert s.status_code == 302  # 无 JS 表单交分成功后回到同一派单页
 
     # 用旧预览确认 -> 409 stale，且 blocker 明确是 scored
     c1 = jpost(client, f"/api/previews/{p1['token']}/confirm")
@@ -456,3 +456,108 @@ def test_loader_rejects_more_than_24_works(app):
     # 载入失败不应破坏原有样例数据（事务回滚 / 校验先于写入）
     assert db.execute("SELECT COUNT(*) c FROM works").fetchone()["c"] == 8
     db.close()
+
+
+# ---------------------------------------------------------------------------
+# 派单页逐行提交 / 核对原派单
+# ---------------------------------------------------------------------------
+
+def test_fetch_submit_only_updates_this_row_json(client, db):
+    aid = assignment_id(db, "J05", "W03")  # 待评
+    other = assignment_id(db, "J03", "W02")  # 另一张待评单，保持不动
+
+    r = client.post(f"/assignments/{aid}/score", data={"score": "77"},
+                    headers={"X-Requested-With": "fetch"})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["ok"] is True
+    assert body["assignment_id"] == aid
+    assert body["score"] == 77
+    assert body["state"] == "scored"
+    assert body["can_submit"] is False
+    assert db.execute("SELECT score FROM assignments WHERE id=?",
+                      (other,)).fetchone()["score"] is None
+
+    # 两个标签页同时交同一单：后到的一份 409，并带回库中先入库的分数
+    again = client.post(f"/assignments/{aid}/score", data={"score": "88"},
+                        headers={"X-Requested-With": "fetch"})
+    assert again.status_code == 409
+    body2 = again.get_json()
+    assert body2["code"] == "already_scored"
+    assert body2["score"] == 77
+    assert db.execute("SELECT score FROM assignments WHERE id=?",
+                      (aid,)).fetchone()["score"] == 77
+
+    # 无 JS 兜底：普通表单 POST 留在同一派单页（302 回本页），只更新本行
+    aid2 = assignment_id(db, "J03", "W02")
+    html = client.post(f"/assignments/{aid2}/score", data={"score": "82"})
+    assert html.status_code == 302
+    assert html.headers["Location"].startswith("/judges/J03")
+
+
+def test_check_only_original_assignment(client, db):
+    pending = assignment_id(db, "J03", "W02")
+    voided_before = assignment_id(db, "J06", "W04")  # 先登记回避让它作废
+    jpost(client, "/api/recusals", {"judge_code": "J06", "work_code": "W04"})
+
+    # 仍待评 -> 允许重试
+    s = client.get(f"/assignments/{pending}/state").get_json()
+    assert s["state"] == "pending" and s["can_submit"] is True
+
+    # 已作废 -> 停用提交，并说明原因；分数不入库
+    s = client.get(f"/assignments/{voided_before}/state").get_json()
+    assert s["state"] == "voided" and s["can_submit"] is False
+    assert s["void_reason"] == "recusal"
+    r = client.post(f"/assignments/{voided_before}/score",
+                    data={"score": "60"},
+                    headers={"X-Requested-With": "fetch"})
+    assert r.status_code == 409 and r.get_json()["code"] == "assignment_voided"
+    assert db.execute("SELECT score FROM assignments WHERE id=?",
+                      (voided_before,)).fetchone()["score"] is None
+
+    # 已在库里收了分：核对返回库里的分数，不允许再提交
+    existing = assignment_id(db, "J04", "W03")  # 样例中已带 78 分
+    s = client.get(f"/assignments/{existing}/state").get_json()
+    assert s["state"] == "scored" and s["score"] == 78
+    assert s["can_submit"] is False
+
+    # 核对只查原派单：不涉及预览计划，也不会新建任何派单
+    assert db.execute(
+        "SELECT COUNT(*) c FROM assignments").fetchone()["c"] == 16
+    assert db.execute(
+        "SELECT COUNT(*) c FROM previews").fetchone()["c"] == 0
+
+    # 不存在的派单号：核对给出 404 + 结构化提示
+    missing = client.get("/assignments/99999/state",
+                         headers={"X-Requested-With": "fetch"})
+    assert missing.status_code == 404
+    assert missing.get_json()["state"] == "missing"
+
+
+def test_html_row_notice_after_voided_submit(client, db):
+    jpost(client, "/api/recusals", {"judge_code": "J05", "work_code": "W03"})
+    vid = assignment_id(db, "J05", "W03", status="voided")
+    page = client.post(f"/assignments/{vid}/score", data={"score": "65"})
+    assert page.status_code == 409
+    text = page.get_data(as_text=True)
+    assert f"#{vid}" in text
+    assert "拒收" in text
+    assert 'data-assignment-id="%d"' % vid in text
+    # J05 其他待评单（W06、W07）仍在，本行报错不影响其他行可提交
+    assert 'data-state="pending"' in text
+    assert 'data-assignment-id="%d"' % assignment_id(db, "J05", "W06") in text
+    assert 'data-assignment-id="%d"' % assignment_id(db, "J05", "W07") in text
+
+
+def test_replace_load_resets_assignment_ids(client, db):
+    from pathlib import Path
+
+    from app.loader import load_file
+
+    sample_path = Path(__file__).resolve().parent.parent / "data" / "sample_data.json"
+    sample = json.loads(sample_path.read_text(encoding="utf-8"))
+    load_file(db, sample_path, replace=True)
+    row = db.execute(
+        "SELECT MIN(id) lo, MAX(id) hi, COUNT(*) n FROM assignments").fetchone()
+    assert (row["lo"], row["hi"], row["n"]) == (1, 16, 16)
+    assert len(sample["assignments"]) == 16
